@@ -97,12 +97,22 @@ function itemTitle(item: PresentCardItem): string {
 	return `${item.path}\n${new Date(item.mtime).toLocaleString()}`;
 }
 
+function formatProgress(received: number, total: number): string {
+	const r = formatPresentSize(received) ?? "?";
+	if (total > 0) {
+		const pct = Math.min(100, Math.round((received / total) * 100));
+		return `${r} / ${formatPresentSize(total)} · ${pct}%`;
+	}
+	return `${r} downloaded…`;
+}
+
 /** 单行：文件头（图标/名字/说明/体积 + 动作）+ 媒体或摘录。 */
 function PresentRow({ item }: { item: PresentCardItem }) {
 	const t = useT();
 	const { copied, copy } = useCopyFeedback({ duration: 1200 });
 	const [mediaFailed, setMediaFailed] = useState(false);
 	const [downloadError, setDownloadError] = useState("");
+	const [downloadProgress, setDownloadProgress] = useState<{ received: number; total: number } | null>(null);
 
 	const media = mediaFailed ? null : inlineMediaKind(item.kind);
 	const size = formatPresentSize(item.size);
@@ -117,7 +127,10 @@ function PresentRow({ item }: { item: PresentCardItem }) {
 
 	const download = () => {
 		setDownloadError("");
-		void downloadFile(item.target, item.name).then((r) => {
+		void downloadFile(item.target, item.name, (received, total) => {
+			setDownloadProgress({ received, total });
+		}).then((r) => {
+			setDownloadProgress(null);
 			if (r.ok || r.cancelled) return;
 			setDownloadError(r.error === DOWNLOAD_FILE_NOT_FOUND ? t("fileNotFoundShort") : r.error);
 		});
@@ -204,6 +217,11 @@ function PresentRow({ item }: { item: PresentCardItem }) {
 			</div>
 
 			{missing && <div className="present-item-warn">{t("presentMissing")}</div>}
+			{downloadProgress && (
+				<div className="present-item-warn" aria-live="polite">
+					{formatProgress(downloadProgress.received, downloadProgress.total)}
+				</div>
+			)}
 			{downloadError && <div className="present-item-warn">{t("downloadFailed", { error: downloadError })}</div>}
 
 			{media === "image" && (
