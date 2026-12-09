@@ -77,31 +77,86 @@ export const DOWNLOAD_FILE_NOT_FOUND = "FILE_NOT_FOUND";
 
 type DownloadResult = { ok: true } | { ok: false; cancelled: true } | { ok: false; cancelled: false; error: string };
 
-export async function downloadFile(path: string, name: string): Promise<DownloadResult> {
+export async function downloadFile(
+	path: string,
+	name: string,
+	onProgress?: (received: number, total: number) => void,
+): Promise<DownloadResult> {
 	// On Windows the save name must be sanitized or the save silently fails
 	// with an unreadable name (e.g. "a:b.txt" → refused).
 	const saveName = IS_WINDOWS ? sanitizeFileName(name) : name;
 	try {
-		const res = await fetch(downloadUrl(path));
-		if (!res.ok) {
-			const body = await res.text().catch(() => "");
-			return {
-				ok: false,
-				cancelled: false,
-				error: body || (res.status === 404 ? DOWNLOAD_FILE_NOT_FOUND : `HTTP ${res.status}`),
+		// Resumable download loop: on a stall the server-side sendFile
+		// supports Range requests, so we pick up from the last byte instead
+		// of throwing away everything received so far (flaky wifi case).
+		const chunks: Uint8Array[] = [];
+		let received = 0;
+		let total = 0;
+		let attempt = 0;
+		const MAX_ATTEMPTS = 20;
+		for (;;) {
+			const controller = new AbortController();
+			const rangeHeader = received > 0 ? { Range: `bytes=${received}-` } : undefined;
+			const res = await fetch(downloadUrl(path), { signal: controller.signal, headers: rangeHeader });
+			if (!res.ok) {
+				const body = await res.text().catch(() => "");
+				return {
+					ok: false,
+					cancelled: false,
+					error: body || (res.status === 404 ? DOWNLOAD_FILE_NOT_FOUND : `HTTP ${res.status}`),
+				};
+			}
+			let from = 0;
+			if (res.status === 206) {
+				// Parse "bytes 12345-67889/187774357" — server honoured the resume.
+				const cr = res.headers.get("content-range") ?? "";
+				const m = /bytes \d+-\d+\/(\d+)/.exec(cr);
+				total = m ? Number(m[1]) : 0;
+				const start = Number(/bytes (\d+)-/.exec(cr)?.[1] ?? "0");
+				// Drop any tail fetched beyond the resume point (duplicate bytes).
+				while (received > start && chunks.length > 0) {
+					const last = chunks[chunks.length - 1];
+					const lastLen = (last as Uint8Array).byteLength;
+					if (received - lastLen >= start) {
+						chunks.pop();
+						received -= lastLen;
+					} else {
+						const keep = lastLen - (received - start);
+						chunks[chunks.length - 1] = (last as Uint8Array).slice(lastLen - keep);
+						received = start;
+					}
+				}
+				from = start;
+			} else {
+				total = Number(res.headers.get("content-length") ?? "0");
+				if (received > 0) {
+					// Server ignored the Range header — restart from scratch.
+					chunks.length = 0;
+					received = 0;
+					from = 0;
+				}
+			}
+			if (total > BLOB_MAX_BYTES) {
+				// Too big to buffer — let the browser stream it natively. This is
+				// the one path still subject to Safe Browsing on Windows.
+				window.location.assign(downloadUrl(path));
+				return { ok: true };
+			}
+			const report = (n: number) => onProgress?.(from + n, total);
+			const addChunk = (v: Uint8Array) => {
+				chunks.push(v);
+				received += v.byteLength;
 			};
+			const stalled = await readBlobWithProgress(res, report, addChunk, controller);
+			if (!stalled) break;
+			attempt += 1;
+			if (attempt >= MAX_ATTEMPTS) {
+				return { ok: false, cancelled: false, error: `download stalled after ${MAX_ATTEMPTS} resumes` };
+			}
+			// Brief pause before resuming; server may still be flushing.
+			await new Promise((r) => setTimeout(r, 1500));
 		}
-		const len = Number(res.headers.get("content-length") ?? "0");
-		if (len > BLOB_MAX_BYTES) {
-			// Too big to buffer — let the browser stream it natively. This is
-			// the one path still subject to Safe Browsing on Windows.
-			window.location.assign(downloadUrl(path));
-			return { ok: true };
-		}
-		const blob = await res.blob();
-		if (window.showSaveFilePicker && window.isSecureContext) {
-			return saveViaFilePicker(blob, saveName);
-		}
+		const blob = new Blob(chunks as BlobPart[]);
 		return saveViaAnchor(blob, saveName);
 	} catch (e) {
 		return {
@@ -110,6 +165,71 @@ export async function downloadFile(path: string, name: string): Promise<Download
 			error: e instanceof Error ? e.message : String(e),
 		};
 	}
+}
+
+/** If no bytes arrive for this long, treat the download as stalled: abort the
+ *  request and let the caller resume from the last received byte (observed on
+ *  flaky wifi behind a proxy chain — the fetch just sits there, silently). */
+const STALL_TIMEOUT_MS = 30_000;
+
+/** Stream the response body, calling onProgress/addChunk per chunk.
+ *  Returns true when the stream stalled (caller may resume with a Range
+ *  request); throws on other errors. Falls back to res.blob() when streaming
+ *  is unavailable — the blob is delivered through addChunk instead. */
+async function readBlobWithProgress(
+	res: Response,
+	onProgress?: (received: number) => void,
+	addChunk?: (chunk: Uint8Array) => void,
+	controller?: AbortController,
+): Promise<boolean> {
+	const body = res.body;
+	if (!body || !addChunk || !onProgress) {
+		const blob = await res.blob();
+		const buf = new Uint8Array(await blob.arrayBuffer());
+		addChunk?.(buf);
+		onProgress?.(buf.byteLength);
+		return false;
+	}
+	let stalled = false;
+	let lastChunkAt = Date.now();
+	let received = 0;
+	const stallTimer = controller
+		? window.setInterval(() => {
+				if (Date.now() - lastChunkAt > STALL_TIMEOUT_MS) {
+					stalled = true;
+					controller.abort();
+				}
+			}, 5_000)
+		: undefined;
+	const reader = body.getReader();
+	try {
+		for (;;) {
+			let step: ReadableStreamReadResult<Uint8Array>;
+			try {
+				step = await reader.read();
+			} catch (e) {
+				if (stalled) {
+					return true;
+				}
+				throw e;
+			}
+			if (stalled) {
+				void reader.cancel().catch(() => {});
+				return true;
+			}
+			const { done, value } = step;
+			if (done) break;
+			if (value) {
+				addChunk(value);
+				received += value.byteLength;
+				lastChunkAt = Date.now();
+				onProgress(received);
+			}
+		}
+	} finally {
+		if (stallTimer) window.clearInterval(stallTimer);
+	}
+	return false;
 }
 
 /** Save an already-fetched temporary archive without requesting it a second time. */
